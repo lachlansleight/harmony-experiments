@@ -8,6 +8,17 @@ export const sketch = (p: p5) => {
   let pitchIntensities = new Float32Array(128).fill(0);
   let held = new Array(128).fill(false);
 
+  // Harmonic analysis state
+  let harmonicCenter = 0;
+  let harmonicSpread = 0;
+  const INTENSITY_THRESHOLD = 0.5; // configurable threshold
+
+  // Circle of fifths mapping: semitone index -> fifth position
+  // C=0, G=1, D=2, A=3, E=4, B=5, F#=6, C#=7, G#=8, D#=9, A#=10, F=11
+  const CIRCLE_OF_FIFTHS = [0, 7, 2, 9, 4, 11, 6, 1, 8, 3, 10, 5];
+  // Reverse mapping: fifth position -> semitone index
+  const FIFTHS_TO_SEMITONE = [0, 7, 2, 9, 4, 11, 6, 1, 8, 3, 10, 5];
+
   // Precompute per-note "held" half-lives (seconds). Bass slower, treble faster.
   const HALF_LIFE_HELD = Array.from({ length: 128 }, (_, n) => {
     // Map A0(21)→6s to C8(108)→1.2s, clamp outside
@@ -22,7 +33,98 @@ export const sketch = (p: p5) => {
   const K_HELD = HALF_LIFE_HELD.map(h => (h > 0 ? LN2 / h : LN2 / 6));
 
   // Not-held decay target: 99% decay in 1s → factor per second = 0.01
-  const LN_0_01 = Math.log(0.01);
+  const FixedDecayRate = Math.log(0.5);
+
+  function calculateHarmonicCenterAndSpread(semitoneIntensities: Float32Array) {
+    // Find active semitones (above threshold)
+    const activeNotes: { fifthPos: number; intensity: number; semitone: number }[] = [];
+    
+    for (let semitone = 0; semitone < 12; semitone++) {
+      const intensity = semitoneIntensities[semitone];
+      if (intensity > INTENSITY_THRESHOLD) {
+        activeNotes.push({
+          fifthPos: CIRCLE_OF_FIFTHS[semitone],
+          intensity,
+          semitone
+        });
+      }
+    }
+
+    // If no active notes, don't update center/spread
+    if (activeNotes.length === 0) {
+      return { center: harmonicCenter, spread: harmonicSpread };
+    }
+
+    // Sort by fifth position
+    activeNotes.sort((a, b) => a.fifthPos - b.fifthPos);
+
+    // Find the smallest arc that encompasses all active notes
+    let bestArcStart = 0;
+    let bestArcSize = 12;
+    
+    for (let start = 0; start < 12; start++) {
+      // Calculate arc size starting from this position
+      let maxPos = start;
+      for (const note of activeNotes) {
+        let pos = note.fifthPos;
+        // Normalize position relative to start (handle wraparound)
+        if (pos < start) pos += 12;
+        maxPos = Math.max(maxPos, pos);
+      }
+      
+      const arcSize = maxPos - start;
+      if (arcSize < bestArcSize) {
+        bestArcSize = arcSize;
+        bestArcStart = start;
+      }
+    }
+
+    // Calculate intensity-weighted center within the best arc
+    let weightedSum = 0;
+    let totalWeight = 0;
+    
+    for (const note of activeNotes) {
+      let pos = note.fifthPos;
+      // Normalize position relative to arc start
+      if (pos < bestArcStart) pos += 12;
+      
+      weightedSum += pos * note.intensity;
+      totalWeight += note.intensity;
+    }
+
+    const weightedCenter = weightedSum / totalWeight;
+    // Normalize back to 0-11 range
+    const normalizedCenter = weightedCenter % 12;
+    
+    const newSpread = bestArcSize / 2;
+
+    return { center: normalizedCenter, spread: newSpread };
+  }
+
+  function circularLerp(from: number, to: number, amount: number, max: number = 12): number {
+    // Calculate the shortest distance around the circle
+    const diff = to - from;
+    
+    // Find the shortest path (could be direct, or wrapped around)
+    let shortestDiff;
+    if (Math.abs(diff) <= max / 2) {
+      // Direct path is shorter
+      shortestDiff = diff;
+    } else {
+      // Wrapped path is shorter
+      if (diff > 0) {
+        shortestDiff = diff - max; // Go backwards around circle
+      } else {
+        shortestDiff = diff + max; // Go forwards around circle
+      }
+    }
+    
+    // Lerp using the shortest path
+    const result = from + shortestDiff * amount;
+    
+    // Normalize to 0-max range
+    return ((result % max) + max) % max;
+  }
 
   function onMIDISuccess(midi: WebMidi.MIDIAccess) {
     console.log("MIDI access successful");
@@ -85,7 +187,7 @@ export const sketch = (p: p5) => {
         pitchIntensities[n] = x * Math.exp(-k * dt);
       } else {
         // Not held: 99% decay per second → multiply by 0.01^dt
-        pitchIntensities[n] = x * Math.exp(LN_0_01 * dt);
+        pitchIntensities[n] = x * Math.exp(FixedDecayRate * dt);
       }
 
       // Floor to zero to avoid denormals
@@ -100,12 +202,18 @@ export const sketch = (p: p5) => {
       if (v > semitoneIntensities[cls]) semitoneIntensities[cls] = v;
     }
 
+    // Calculate harmonic center and spread
+    const harmonicResult = calculateHarmonicCenterAndSpread(semitoneIntensities);
+    // Lerp harmonic center through shortest path around circle
+    harmonicCenter = circularLerp(harmonicCenter, harmonicResult.center, 3 * dt);
+    harmonicSpread = p.lerp(harmonicSpread, harmonicResult.spread, 3 * dt);
+
     // Placeholder for harmonic center/spread (to be implemented next)
     const state = {
       pitchIntensities: Array.from(pitchIntensities),     // length 128
       semitoneIntensities: Array.from(semitoneIntensities), // length 12
-      harmonicCenter: 0,
-      harmonicSpread: 0,
+      harmonicCenter,
+      harmonicSpread,
     };
 
     // console.log(state);
@@ -145,9 +253,9 @@ export const sketch = (p: p5) => {
     }
 
     // 2. Semitone intensities (12 larger bars)
-    const semitoneBarWidth = 60;
+    const semitoneBarWidth = 20;
     const semitoneBarMaxHeight = 200;
-    const semitoneStartX = 400;
+    const semitoneStartX = 50;
     const semitoneStartY = 250;
     const semitoneNames = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
     
@@ -161,6 +269,15 @@ export const sketch = (p: p5) => {
       const hue = p.map(i, 0, 12, 0, 360);
       p.colorMode(p.HSB, 360, 100, 100);
       p.fill(hue, 80, p.map(intensity, 0, 1, 20, 100));
+      
+      // Highlight bars above threshold
+      if (intensity > INTENSITY_THRESHOLD) {
+        p.stroke(255, 255, 255);
+        p.strokeWeight(3);
+      } else {
+        p.noStroke();
+      }
+      
       p.rect(x, y, semitoneBarWidth, barHeight);
       
       // Labels
@@ -171,30 +288,81 @@ export const sketch = (p: p5) => {
       p.text(semitoneNames[i], x + semitoneBarWidth/2, semitoneStartY + semitoneBarMaxHeight + 20);
     }
 
-    // 3. Harmonic analysis visualization (large circle)
-    const harmonicCenterX = 1400;
-    const harmonicCenterY = 300;
+    // 3. Harmonic analysis visualization (circle of fifths)
+    const harmonicCenterX = 650;
+    const harmonicCenterY = 225;
     const harmonicRadius = 150;
     
-    // Outer circle for spread (placeholder - will be dynamic)
+    // Draw circle of fifths background
     p.noFill();
-    p.stroke(100, 150, 200);
+    p.stroke(60, 60, 60);
     p.strokeWeight(2);
     p.circle(harmonicCenterX, harmonicCenterY, harmonicRadius * 2);
     
-    // Inner circle for center (placeholder - will be dynamic)
-    p.fill(100, 150, 200, 100);
-    p.noStroke();
-    p.circle(harmonicCenterX, harmonicCenterY, 20);
+    // Draw fifth positions and labels
+    const fifthNames = ['C', 'G', 'D', 'A', 'E', 'B', 'F#', 'C#', 'G#', 'D#', 'A#', 'F'];
+    for (let i = 0; i < 12; i++) {
+      const angle = p.map(i, 0, 12, -p.PI/2, -p.PI/2 + p.TWO_PI);
+      const x = harmonicCenterX + Math.cos(angle) * harmonicRadius;
+      const y = harmonicCenterY + Math.sin(angle) * harmonicRadius;
+      
+      // Get semitone for this fifth position
+      const semitone = FIFTHS_TO_SEMITONE[i];
+      const intensity = semitoneIntensities[semitone];
+      
+      // Draw position marker
+      if (intensity > INTENSITY_THRESHOLD) {
+        p.fill(100, 255, 100);
+        p.stroke(255);
+        p.strokeWeight(2);
+      } else {
+        p.fill(80, 80, 80);
+        p.stroke(120, 120, 120);
+        p.strokeWeight(1);
+      }
+      p.circle(x, y, 20);
+      
+      // Label
+      p.fill(255);
+      p.noStroke();
+      p.textAlign(p.CENTER, p.CENTER);
+      p.textSize(10);
+      p.text(fifthNames[i], x, y);
+    }
+    
+    // Draw harmonic spread arc
+    if (harmonicSpread > 0) {
+      const centerAngle = p.map(harmonicCenter, 0, 12, -p.PI/2, -p.PI/2 + p.TWO_PI);
+      const spreadAngle = p.map(harmonicSpread, 0, 6, 0, p.PI);
+      
+      p.noFill();
+      p.stroke(255, 200, 100);
+      p.strokeWeight(4);
+      p.arc(harmonicCenterX, harmonicCenterY, harmonicRadius * 1.6, harmonicRadius * 1.6, 
+            centerAngle - spreadAngle, centerAngle + spreadAngle);
+    }
+    
+    // Draw harmonic center
+    if (harmonicSpread > 0) {
+      const centerAngle = p.map(harmonicCenter, 0, 12, -p.PI/2, -p.PI/2 + p.TWO_PI);
+      const centerX = harmonicCenterX + Math.cos(centerAngle) * harmonicRadius * 0.8;
+      const centerY = harmonicCenterY + Math.sin(centerAngle) * harmonicRadius * 0.8;
+      
+      p.fill(255, 200, 100);
+      p.noStroke();
+      p.circle(centerX, centerY, 15);
+    }
     
     // Labels
     p.fill(255);
     p.textAlign(p.CENTER);
     p.textSize(16);
-    p.text("Harmonic Analysis", harmonicCenterX, harmonicCenterY - harmonicRadius - 20);
+    p.text("Harmonic Analysis (Circle of Fifths)", harmonicCenterX, harmonicCenterY - harmonicRadius - 40);
     p.textSize(12);
-    p.text(`Center: ${state.harmonicCenter.toFixed(2)}`, harmonicCenterX, harmonicCenterY + harmonicRadius + 30);
-    p.text(`Spread: ${state.harmonicSpread.toFixed(2)}`, harmonicCenterX, harmonicCenterY + harmonicRadius + 50);
+    p.text(`Center: ${harmonicCenter.toFixed(2)} (${fifthNames[Math.round(harmonicCenter) % 12]})`, 
+           harmonicCenterX, harmonicCenterY + harmonicRadius + 30);
+    p.text(`Spread: ${harmonicSpread.toFixed(2)} semitones`, harmonicCenterX, harmonicCenterY + harmonicRadius + 50);
+    p.text(`Threshold: ${INTENSITY_THRESHOLD}`, harmonicCenterX, harmonicCenterY + harmonicRadius + 70);
 
     // Section labels
     p.fill(255);
